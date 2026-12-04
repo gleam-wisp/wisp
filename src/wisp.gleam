@@ -615,7 +615,7 @@ pub fn get_max_body_size(request: Request) -> Int {
 /// This function will panic if the key is less than 64 bytes long.
 ///
 pub fn set_secret_key_base(request: Request, key: String) -> Request {
-  case string.byte_size(key) < 64 {
+  case string.code_unit_size(key) < 64 {
     True -> panic as "Secret key base must be at least 64 bytes long"
     False ->
       internal.Connection(..request.body, secret_key_base: key)
@@ -1161,7 +1161,7 @@ fn multipart_body(
       let used = size_read - bit_array.byte_size(remaining) - 2
       let used = case done {
         // If this is the last chunk, we need to account for the boundary.
-        True -> used - 4 - string.byte_size(boundary)
+        True -> used - 4 - string.code_unit_size(boundary)
         False -> used
       }
       use quota <- result.try(decrement_quota(quota, used))
