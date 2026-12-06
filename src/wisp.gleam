@@ -384,6 +384,12 @@ pub fn accepted() -> Response {
 /// // )
 /// ```
 ///
+/// ## Security
+///
+/// The URL given to this function is not escaped in any way. If the URL
+/// originates from user input be sure to percent encode any `\r\n` and `NUL`
+/// characters.
+///
 pub fn redirect(to url: String) -> Response {
   HttpResponse(
     303,
@@ -409,6 +415,12 @@ pub fn redirect(to url: String) -> Response {
 /// //   Text("You are being redirected: https://example.com"),
 /// // )
 /// ```
+///
+/// ## Security
+///
+/// The URL given to this function is not escaped in any way. If the URL
+/// originates from user input be sure to percent encode any `\r\n` and `NUL`
+/// characters.
 ///
 pub fn permanent_redirect(to url: String) -> Response {
   HttpResponse(
