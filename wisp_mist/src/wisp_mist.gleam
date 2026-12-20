@@ -2,12 +2,15 @@ import exception
 import gleam/bytes_tree
 import gleam/http/request.{type Request as HttpRequest}
 import gleam/http/response.{type Response as HttpResponse}
+import gleam/list
 import gleam/option
 import gleam/result
 import gleam/string
+import glisten/socket
 import mist
 import wisp
 import wisp/internal
+import wisp/websocket
 
 //
 // Running the server
@@ -43,15 +46,15 @@ pub fn handler(
   fn(request: HttpRequest(_)) {
     let connection =
       internal.make_connection(mist_body_reader(request), secret_key_base)
-    let request = request.set_body(request, connection)
+    let wisp_request = request.set_body(request, connection)
 
     use <- exception.defer(fn() {
-      let assert Ok(_) = wisp.delete_temporary_files(request)
+      let assert Ok(_) = wisp.delete_temporary_files(wisp_request)
     })
 
-    request
+    wisp_request
     |> handler
-    |> mist_response
+    |> mist_response(request, _)
   }
 }
 
@@ -76,13 +79,17 @@ fn wrap_mist_chunk(
   })
 }
 
-fn mist_response(response: wisp.Response) -> HttpResponse(mist.ResponseData) {
+fn mist_response(
+  request: HttpRequest(mist.Connection),
+  response: wisp.Response,
+) -> HttpResponse(mist.ResponseData) {
   case response.body {
     wisp.Text(text) ->
       response.set_body(response, mist.Bytes(bytes_tree.from_string(text)))
     wisp.Bytes(bytes) -> response.set_body(response, mist.Bytes(bytes))
     wisp.File(path:, offset:, limit:) ->
       mist_send_file(response, path, offset, limit)
+    wisp.WebSocket(upgrade) -> mist_websocket(request, response, upgrade)
   }
 }
 
@@ -100,5 +107,79 @@ fn mist_send_file(
       response.new(500)
       |> response.set_body(mist.Bytes(bytes_tree.new()))
     }
+  }
+}
+
+fn mist_websocket(
+  request: HttpRequest(mist.Connection),
+  response: wisp.Response,
+  upgrade: websocket.Upgrade,
+) -> HttpResponse(mist.ResponseData) {
+  let upgraded =
+    mist.websocket(
+      request:,
+      on_init: fn(connection) {
+        let session = websocket.start(upgrade, mist_transport(connection))
+        #(session, option.Some(session.selector))
+      },
+      handler: fn(session: websocket.Session, message, _connection) {
+        let step = case message {
+          mist.Text(text) -> session.on_text(text)
+          mist.Binary(data) -> session.on_binary(data)
+          mist.Custom(run) -> run()
+          // The client or the server is going away. mist calls `on_close`
+          // after the handler stops.
+          mist.Closed | mist.Shutdown -> websocket.Stop
+        }
+        case step {
+          // Always continue with the new session's selector: the previous
+          // one would run messages against the previous state.
+          websocket.Continue(session) ->
+            mist.continue(session)
+            |> mist.with_selector(session.selector)
+          websocket.Stop -> mist.stop()
+          websocket.StopAbnormal(reason:) -> mist.stop_abnormal(reason)
+        }
+      },
+      // mist calls this once, with the last session the handler continued
+      // with, however the connection ends.
+      on_close: fn(session) { session.on_close() },
+    )
+
+  // Keep any headers set by the application or its middleware, such as
+  // cookies, on the upgrade response. The handshake headers belong to the web
+  // server: replacing them would make browsers refuse the upgrade.
+  response.headers
+  |> list.filter(fn(header) { !is_handshake_header(header.0) })
+  |> list.fold(upgraded, fn(upgraded, header) {
+    response.set_header(upgraded, header.0, header.1)
+  })
+}
+
+fn mist_transport(connection: mist.WebsocketConnection) -> websocket.Transport {
+  websocket.Transport(
+    send_text: fn(text) {
+      mist.send_text_frame(connection, text)
+      |> result.map_error(mist_send_error)
+    },
+    send_binary: fn(data) {
+      mist.send_binary_frame(connection, data)
+      |> result.map_error(mist_send_error)
+    },
+  )
+}
+
+fn mist_send_error(reason: socket.SocketReason) -> websocket.SendError {
+  case reason {
+    socket.Closed -> websocket.ConnectionClosed
+    _ -> websocket.SendFailed(string.inspect(reason))
+  }
+}
+
+fn is_handshake_header(name: String) -> Bool {
+  case name {
+    "connection" | "upgrade" | "content-length" -> True
+    "sec-websocket-" <> _ -> True
+    _ -> False
   }
 }
