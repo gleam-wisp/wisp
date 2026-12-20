@@ -4,6 +4,7 @@ import gleam/bit_array
 import gleam/crypto
 import gleam/int
 import gleam/string
+import wisp/websocket
 
 // HELPERS
 
@@ -24,6 +25,7 @@ pub type Connection {
     read_chunk_size: Int,
     secret_key_base: String,
     temporary_directory: String,
+    websocket_origins: websocket.AllowedOrigins,
   )
 }
 
@@ -44,6 +46,7 @@ pub fn make_connection(
     read_chunk_size: 1_000_000,
     temporary_directory: temporary_directory,
     secret_key_base: secret_key_base,
+    websocket_origins: websocket.SameOrigin,
   )
 }
 

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Breaking:** The `Body` type has a new `WebSocket` variant, so code that
+  matches on `Body` needs a case for it.
+- Added the `websocket` function and the `wisp/websocket` module for upgrading
+  a request to a WebSocket. Each endpoint chooses its own state and message
+  types.
+- `websocket` refuses handshakes from other origins with status 403, to
+  protect against cross-site WebSocket hijacking. Use the new
+  `set_websocket_origins` function and `websocket.AllowedOrigins` type to
+  allow other origins.
+- Added the `websocket`, `send_text`, `send_binary`, `receive_message`,
+  `sent_frames`, `is_closed` and `close` functions and the `Socket` and
+  `Frame` types to the `wisp/simulate` module, for testing WebSockets.
 - Fixed a bug in the `static_file_handler` where valid requests were rejected
   because the `range.limit` was incorrectly treated as the end of the range.
 - The Mist web server related module has been moved to the `wisp_mist` adapter

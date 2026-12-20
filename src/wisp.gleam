@@ -9,6 +9,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/erlang/application
 import gleam/erlang/atom.{type Atom}
+import gleam/erlang/process.{type Selector}
 import gleam/http.{type Method}
 import gleam/http/cookie
 import gleam/http/request.{type Request as HttpRequest}
@@ -28,6 +29,7 @@ import logging
 import marceau
 import simplifile
 import wisp/internal
+import wisp/websocket
 
 //
 // Responses
@@ -66,6 +68,12 @@ pub type Body {
     /// The maximum number of bytes to send. Set to `None` for the whole file.
     limit: Option(Int),
   )
+  /// A WebSocket connection.
+  ///
+  /// Create this body with the `websocket` function. The web server adapter
+  /// upgrades the connection to a WebSocket and runs it.
+  ///
+  WebSocket(websocket.Upgrade)
 }
 
 /// An alias for a HTTP response containing a `Body`.
@@ -594,6 +602,35 @@ fn buffered_read(
     <<>> -> reader.reader(chunk_size)
     _ -> Ok(internal.Chunk(reader.buffer, reader.reader))
   }
+}
+
+/// Set which web pages may open a WebSocket with this request. The default is
+/// `websocket.SameOrigin`.
+///
+/// See `websocket.AllowedOrigins` for why this matters.
+///
+/// # Examples
+///
+/// ```gleam
+/// request
+/// |> wisp.set_websocket_origins(
+///   websocket.SameOriginAnd(["https://partner.example.com"]),
+/// )
+/// |> wisp.websocket(on_init:, handler:, on_close:)
+/// ```
+///
+pub fn set_websocket_origins(
+  request: Request,
+  origins: websocket.AllowedOrigins,
+) -> Request {
+  internal.Connection(..request.body, websocket_origins: origins)
+  |> request.set_body(request, _)
+}
+
+/// Get which web pages may open a WebSocket with this request.
+///
+pub fn get_websocket_origins(request: Request) -> websocket.AllowedOrigins {
+  request.body.websocket_origins
 }
 
 /// Set the maximum permitted size of a request body of the request in bytes.
@@ -2184,4 +2221,178 @@ pub fn content_security_policy_protection(
     <> "' 'strict-dynamic'; object-src 'none'; base-uri 'none'"
   handle_request(nonce)
   |> response.set_header("content-security-policy", header)
+}
+
+//
+// WebSockets
+//
+
+/// Upgrade the request to a WebSocket connection.
+///
+/// - `on_init` is called once the connection has been upgraded. It is given
+///   an empty selector to add the subjects your application uses to send
+///   messages to this WebSocket, and returns the starting state along with
+///   that selector.
+/// - `handler` is called for each frame from the client and for each message
+///   the selector receives.
+/// - `on_close` is called once with the last state the handler continued
+///   with, after the connection has ended for any reason.
+///
+/// Each endpoint chooses its own state and message types: the returned
+/// response is an ordinary `Response`, so endpoints with different types can
+/// be served by the same router.
+///
+/// Middleware runs as usual before this function is called, so you can check
+/// sessions and authentication first.
+///
+/// The returned response has status `101 Switching Protocols`, which is what
+/// `log_request` logs. If the request is not a valid WebSocket handshake the
+/// web server sends `400 Bad Request` instead.
+///
+/// Headers set on the returned response, such as cookies, are sent with the
+/// upgrade response by `wisp_ewe`. `wisp_mist` does not send them, as Mist
+/// writes the upgrade response itself. The `connection`, `upgrade`,
+/// `content-length` and `sec-websocket-*` headers are always set by the web
+/// server.
+///
+/// ## Security
+///
+/// - **Origins.** Browsers apply no CORS rules to WebSockets and send the
+///   user's cookies with the handshake, so a page on another site could
+///   open a WebSocket as the user. By default only pages from the same origin
+///   may connect: other origins get `403 Forbidden`. Use
+///   `set_websocket_origins` to allow other origins. Clients that are not
+///   browsers send no origin and are always accepted.
+/// - **Cookies.** Wisp's cookies are `SameSite=Lax`, which stops browsers
+///   sending them on a WebSocket handshake from another site.
+/// - **Authorization.** A connection can stay open for a long time. Check that
+///   the user may perform each action a message asks for, and re-check their
+///   session periodically if it can expire or be revoked.
+/// - **Tokens.** Don't put access tokens in the URL, where proxies and logs may
+///   record them. Use cookies, or send the token in the first message.
+/// - **Limits.** Validate every message, and limit how many messages a client
+///   may send if handling them is expensive. Message size limits are set by
+///   the web server: Ewe accepts frames up to 16 MiB and messages up to 64 MiB.
+///   Mist has no limit, so a client can make it hold very large messages in
+///   memory, including compressed messages that expand when decompressed.
+///
+/// # Examples
+///
+/// ```gleam
+/// import wisp/websocket
+///
+/// fn handle_echo(request: Request) -> Response {
+///   wisp.websocket(
+///     request,
+///     on_init: fn(_connection, selector) { #(Nil, selector) },
+///     handler: fn(connection, state, message) {
+///       case message {
+///         websocket.Text(text) -> {
+///           let _ = websocket.send_text(connection, text)
+///           websocket.continue(state)
+///         }
+///         websocket.Binary(_) | websocket.Custom(_) ->
+///           websocket.continue(state)
+///       }
+///     },
+///     on_close: fn(_state) { Nil },
+///   )
+/// }
+/// ```
+///
+pub fn websocket(
+  request request: Request,
+  on_init on_init: fn(websocket.Connection, Selector(message)) ->
+    #(state, Selector(message)),
+  handler handler: fn(websocket.Connection, state, websocket.Message(message)) ->
+    websocket.Next(state, message),
+  on_close on_close: fn(state) -> Nil,
+) -> Response {
+  case websocket_origin_allowed(request) {
+    True -> {
+      let upgrade = websocket.upgrade(on_init:, handler:, on_close:)
+      response(101)
+      |> set_body(WebSocket(upgrade))
+    }
+    False -> HttpResponse(403, [content_text], Text("Forbidden"))
+  }
+}
+
+// Whether the request's `origin` header is allowed to open a WebSocket,
+// logging a warning if it is not.
+fn websocket_origin_allowed(request: Request) -> Bool {
+  case request.get_header(request, "origin") {
+    // Clients that are not web browsers do not send an origin. They hold
+    // their own credentials, so there is nothing to hijack.
+    Error(Nil) -> True
+    Ok(origin) -> {
+      let allowed = case request.body.websocket_origins {
+        websocket.AnyOrigin -> True
+        websocket.SameOrigin -> is_same_origin(request, origin)
+        websocket.SameOriginAnd(listed) ->
+          is_same_origin(request, origin) || is_listed_origin(origin, listed)
+      }
+      case allowed {
+        True -> Nil
+        False -> log_warning("WebSocket refused for origin: " <> origin)
+      }
+      allowed
+    }
+  }
+}
+
+// An origin as a scheme, host, and port, with the scheme and host lowercased
+// and the default port filled in, so equal origins compare equal.
+type Origin {
+  Origin(scheme: String, host: String, port: Int)
+}
+
+fn parse_origin(origin: String) -> Result(Origin, Nil) {
+  case uri.parse(origin) {
+    Ok(uri.Uri(scheme: option.Some(scheme), host: option.Some(host), port:, ..))
+      if host != ""
+    -> {
+      let scheme = string.lowercase(scheme)
+      use port <- result.map(case port {
+        option.Some(port) -> Ok(port)
+        option.None -> default_port(scheme)
+      })
+      Origin(scheme:, host: string.lowercase(host), port:)
+    }
+    // Includes the "null" origin that browsers send from sandboxed pages and
+    // some redirects. It never identifies this application.
+    _ -> Error(Nil)
+  }
+}
+
+fn default_port(scheme: String) -> Result(Int, Nil) {
+  case scheme {
+    "http" | "ws" -> Ok(80)
+    "https" | "wss" -> Ok(443)
+    _ -> Error(Nil)
+  }
+}
+
+// The `host` header holds no scheme, so the origin's scheme decides the
+// default port when the header has none.
+fn is_same_origin(request: Request, origin: String) -> Bool {
+  case parse_origin(origin), request.get_header(request, "host") {
+    Ok(origin), Ok(host) -> {
+      let #(host, port) = case string.split_once(host, ":") {
+        Ok(#(host, port)) -> #(host, int.parse(port))
+        // No port means the default port for the scheme.
+        Error(Nil) -> #(host, default_port(origin.scheme))
+      }
+      string.lowercase(host) == origin.host && port == Ok(origin.port)
+    }
+    _, _ -> False
+  }
+}
+
+fn is_listed_origin(origin: String, allowed: List(String)) -> Bool {
+  case parse_origin(origin) {
+    Ok(origin) ->
+      list.any(allowed, fn(item) { parse_origin(item) == Ok(origin) })
+    Error(Nil) -> False
+  }
 }
