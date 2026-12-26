@@ -1465,11 +1465,17 @@ pub fn serve_static(
         Ok(file_info) ->
           case simplifile.file_info_type(file_info) {
             simplifile.File -> {
-              response.new(200)
-              |> response.set_header("content-type", content_type)
-              |> response.set_body(File(path:, offset: 0, limit: option.None))
-              |> handle_etag(req, file_info)
-              |> handle_file_range_header(req, file_info, path)
+              let resp =
+                response.new(200)
+                |> response.set_header("content-type", content_type)
+                |> response.set_body(File(path:, offset: 0, limit: option.None))
+                |> handle_etag(req, file_info)
+
+              // A matching `if-none-match` takes precedence over `range`.
+              case resp.status {
+                304 -> resp
+                _ -> handle_file_range_header(resp, req, file_info, path)
+              }
             }
             _ -> handler()
           }
