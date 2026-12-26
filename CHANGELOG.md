@@ -16,6 +16,9 @@
   middleware.
 - Fixed a bug where form fields with the same name would not appear in the same
   order as in a submitted multipart form.
+- Fixed a bug where the `serve_static` middleware would respond with
+  `206 Partial Content` instead of `304 Not Modified` when a request had both a
+  matching `if-none-match` header and a `range` header.
 
 ## v2.2.1 - 2026-03-08
 

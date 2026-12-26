@@ -664,6 +664,21 @@ pub fn serve_static_range_header_invalid_test() {
   assert response.status == 416
 }
 
+pub fn serve_static_range_with_matching_etag_returns_304_test() {
+  let assert Ok(file_info) = simplifile.file_info("test/fixture.txt")
+  let etag = internal.generate_etag(file_info.size, file_info.mtime_seconds)
+
+  let response =
+    simulate.request(http.Get, "/fixture.txt")
+    |> simulate.header("if-none-match", etag)
+    |> simulate.header("range", "bytes=0-2")
+    |> static_file_handler
+
+  assert response.status == 304
+  assert response.headers == [#("etag", etag)]
+  assert response.body == wisp.Text("")
+}
+
 pub fn serve_static_with_uri_encoding_test() {
   let response =
     simulate.request(http.Get, "/fixture+123%26%3F.txt")
